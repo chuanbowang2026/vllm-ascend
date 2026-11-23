@@ -41,20 +41,49 @@ large TTFT differences should appear if the DP-occupancy theory is right.
 
 ## The matrix
 
+Measured on this node by 16-rank alignment: TP ranks **inside** one replica
+stall at the same instant (within 1 ms), so they are not waiting on each
+other. A busy replica waits for the other DP replicas to reach the
+Engram-hash expert-parallel convergence point, and an idle replica
+dummy-steps its way there. The wait is **between replicas**, not inside one.
+
 | run | what it tests |
 |---|---|
 | `baseline_dp4tp4` | the documented recipe, unchanged — everything is relative to this |
-| `topo_dp2tp8` | 8 dies per request instead of 4 |
-| `topo_dp1tp16` | all 16 dies behind one request |
-| `sched_balance` | `enable_balance_scheduling`: stops admitting work when any DP rank is at capacity, which is the mechanism aimed at straggler bubbles |
-| `comm_no_dsacp` | DSA-CP off. It divides the indexer's `O(T·S)` scoring by TP but costs one all-to-all per layer on all 40, including the two that have no indexer |
-| `comm_mc2_0_overlap` | the non-fused MoE path with shared-expert multistream overlap, which `enable_fused_mc2: 1` force-disables |
-| `batch_16k` | larger prefill chunks |
-| `batch_seqs64` | more concurrent sequences |
+| `replica_dp2tp4` | 2 replicas instead of 4, on 8 of 16 dies |
+| `replica_dp1tp4` | 1 replica, on 4 of 16 dies — nothing to wait for |
+| `topo_dp2tp8` | 8 dies behind one request instead of 4 |
+| `sched_balance` | `enable_balance_scheduling`, aimed squarely at straggler bubbles |
+| `sched_balance_dp2` | the same, with fewer replicas to balance |
+| `comm_no_dsacp` | DSA-CP off |
+| `comm_mc2_0_overlap` | non-fused MoE with shared-expert multistream overlap |
+| `batch_16k` / `batch_seqs64` | larger chunks / more concurrent sequences |
 
-`topo_dp1tp16` sets `enable_dsa_cp` and `enable_shared_expert_dp` to false
-automatically, because both require `tensor_parallel_size > 1` paired with
-sequence-parallel MoE and would otherwise be silently dropped.
+**The `replica_*` runs are the decisive ones.** They use *fewer* dies than the
+baseline, so if latency improves anyway, waiting dominates compute and nothing
+else explains it. TP is pinned at 4 so the Engram head shard stays legal — 24
+hash columns over 4 shards — which keeps the experiment free of the
+constraints below.
+
+### Engram constrains which topologies can run at all
+
+`DeepseekV41Engram` shards its 24 hash columns across `tp_size` when
+`dp_shared_memory` is on, and across `tp_size * dp_size` when it is not
+(`engram/embedding.py` `_get_shard_info`). The column count must divide
+evenly, and `platform.py` additionally restricts Engram to `TP ∈ {1,2,4,8}`.
+
+| config | shards | legal |
+|---|---|---|
+| DP4/TP4, shared | 4 | yes |
+| DP2/TP8, shared | 8 | yes |
+| DP2/TP8, **not** shared | 16 | no — 24 % 16 |
+| DP1/TP16 | 16 | no, twice over: TP not whitelisted, and 24 % 16 |
+
+So the sweep sets `dp_shared_memory` per run — on when there is more than one
+replica, off otherwise, since it requires peers to share with. A DP2/TP8
+attempt that fails the divisibility check was almost certainly launched
+without it. `DP1/TP16` is not in the matrix because it cannot be made to work
+without replicating or padding the Engram table.
 
 ## How it measures
 
@@ -85,12 +114,14 @@ those to differ — they trade against each other here.
 
 ## Reading the result
 
-- **A large TTFT gain from `topo_dp1tp16`** confirms that single-request
-  latency was bounded by DP occupancy rather than by compute, and the fix is a
-  deployment choice: a low-DP service for latency-sensitive traffic, the
-  DP4 service for batch.
-- **A gain from `sched_balance`** means the wait bucket was DP stragglers, and
-  more scheduling work is worth doing.
-- **Little movement anywhere** means the wait is something else — host-side
-  scheduling, HCCL synchronisation, or startup effects — and the next step is
-  to break down that 66% directly rather than keep sweeping.
+- **`replica_dp1tp4` beats the baseline on TTFT** while using a quarter of the
+  node: confirms the wait is inter-replica, and the deployment answer is a
+  low-replica service for latency-sensitive traffic alongside the DP4 service
+  for batch.
+- **`sched_balance` closes a bimodal latency distribution** (a measured
+  p25/p75 split of 26k vs 38.7k tokens/s at concurrency 4 points at uneven DP
+  admission): confirms the bubbles are schedulable away without changing the
+  topology, which is the cheaper fix of the two.
+- **Neither moves**: the wait is not replica scheduling after all, and the
+  next step is to break down `wait_event` by which collective it blocks on
+  rather than to keep sweeping configurations.

@@ -57,36 +57,45 @@ BASE_ADDITIONAL = {
 }
 
 MATRIX = [
-    # name                      group       dp tp  additional-config overrides     extra CLI
-    ("baseline_dp4tp4",         "baseline",  4, 4, {},                              []),
+    # name                 group        dp  tp  devices            additional overrides           extra CLI
+    ("baseline_dp4tp4",    "baseline",   4,  4, None, {},                                          []),
 
-    # --- topology: how much silicon one request can use -------------------
-    # DP4 gives a single request 4 of 16 dies. These trade QPS for TTFT.
-    ("topo_dp2tp8",             "topology",  2, 8, {},                              []),
-    ("topo_dp1tp16",            "topology",  1, 16, {},                             []),
+    # --- replica count: the diagnosed root cause --------------------------
+    # 16-rank alignment showed TP ranks inside one replica stall together, so
+    # they are not waiting on each other: a busy replica waits for the other
+    # DP replicas to reach the Engram-hash expert-parallel convergence point,
+    # and an idle replica dummy-steps to get there. Fewer replicas means fewer
+    # peers to wait for. TP stays at 4 so the Engram head shard stays legal
+    # (24 hash columns over 4 shards), and these runs deliberately use FEWER
+    # dies -- if latency improves anyway, waiting dominates compute and there
+    # is no other explanation.
+    ("replica_dp2tp4",     "replica",    2,  4, "0,1,2,3,4,5,6,7", {},                             []),
+    ("replica_dp1tp4",     "replica",    1,  4, "0,1,2,3",         {},                             []),
+
+    # --- topology: more dies behind one request ---------------------------
+    # DP2/TP8 is legal only with dp_shared_memory, which collapses the Engram
+    # shard count to tp_size (8), and 24 % 8 == 0. Without it the shard count
+    # is tp*dp = 16 and startup fails on the head-divisibility check.
+    # DP1/TP16 is doubly blocked -- platform.py restricts Engram to TP in
+    # {1,2,4,8}, and 24 % 16 != 0 regardless -- so it is not in the matrix.
+    ("topo_dp2tp8",        "topology",   2,  8, None, {},                                          []),
 
     # --- scheduler: DP straggler bubbles ----------------------------------
-    # Every DP rank must step together for the expert-parallel collectives, so
-    # one slow rank stalls all of them. balance_scheduling all-gathers each
-    # rank's running count once per engine step and stops admitting when any
+    # The mechanism aimed squarely at the measured root cause: all-gather each
+    # rank's running count once per engine step and stop admitting when any
     # rank is at capacity. Legal here because there is no kv_transfer_config.
-    ("sched_balance",           "scheduler", 4, 4, {},
-        ["--additional-config-scheduler-balance"]),   # expanded below
+    ("sched_balance",      "scheduler",  4,  4, None, {},   ["--additional-config-scheduler-balance"]),
+    ("sched_balance_dp2",  "scheduler",  2,  4, "0,1,2,3,4,5,6,7", {},
+                                                            ["--additional-config-scheduler-balance"]),
 
     # --- communication ----------------------------------------------------
-    # DSA-CP divides the O(T*S) indexer scoring by TP but costs one all-to-all
-    # per layer on all 40 layers, including the two with no indexer at all.
-    # Whether that trade pays depends on the real prompt length distribution.
-    ("comm_no_dsacp",           "comm",      4, 4, {"enable_dsa_cp": False},        []),
-    # Shared-expert overlap is force-disabled while enable_fused_mc2 == 1, so
-    # testing it requires dropping to the non-fused MoE path.
-    ("comm_mc2_0_overlap",      "comm",      4, 4,
-        {"enable_fused_mc2": 0, "multistream_overlap_shared_expert": True},         []),
+    ("comm_no_dsacp",      "comm",       4,  4, None, {"enable_dsa_cp": False},                    []),
+    ("comm_mc2_0_overlap", "comm",       4,  4, None,
+        {"enable_fused_mc2": 0, "multistream_overlap_shared_expert": True},                        []),
 
     # --- batching ---------------------------------------------------------
-    # Larger prefill chunks amortise weights and give the GEMMs more rows.
-    ("batch_16k",               "batch",     4, 4, {},  ["--max-num-batched-tokens", "16384"]),
-    ("batch_seqs64",            "batch",     4, 4, {},  ["--max-num-seqs", "64"]),
+    ("batch_16k",          "batch",      4,  4, None, {},  ["--max-num-batched-tokens", "16384"]),
+    ("batch_seqs64",       "batch",      4,  4, None, {},  ["--max-num-seqs", "64"]),
 ]
 
 # Prompt lengths for the TTFT probe, and the concurrency for the QPS probe.
@@ -255,7 +264,6 @@ def build_command(model_path, port, dp, tp, additional, extra_cli, args):
         "--no-enable-prefix-caching",
         "--compilation-config", '{"cudagraph_mode":"FULL_DECODE_ONLY"}',
         "--async-scheduling",
-        "--engram-config", '{"cpu_offload":true,"dp_shared_memory":true}',
     ]
 
     scheduler_balance = "--additional-config-scheduler-balance" in extra_cli
@@ -263,13 +271,18 @@ def build_command(model_path, port, dp, tp, additional, extra_cli, args):
     if scheduler_balance:
         add["scheduler_config"] = {"enable_balance_scheduling": True}
 
+    # dp_shared_memory needs more than one replica, and it is what collapses
+    # the Engram head shard count from tp*dp to tp. Without it DP2/TP8 fails
+    # the 24-hash-column divisibility check at startup.
+    engram = {"cpu_offload": True, "dp_shared_memory": dp > 1}
+    cli += ["--engram-config", json.dumps(engram)]
     cli += ["--additional-config", json.dumps(add)]
     cli += extra_cli
     return cli
 
 
 def run_one(entry, args, results_dir):
-    name, group, dp, tp, additional, extra_cli = entry
+    name, group, dp, tp, devices, additional, extra_cli = entry
     out_path = os.path.join(results_dir, f"{name}.json")
     if args.resume and os.path.exists(out_path):
         print(f"[skip] {name} (already on disk)")
@@ -285,6 +298,11 @@ def run_one(entry, args, results_dir):
     print(f"  log: {log_path}")
 
     env = dict(os.environ)
+    if devices:
+        # Restrict the run to a subset of the node so replica count can be
+        # varied independently of how many dies the whole job may touch.
+        env["ASCEND_RT_VISIBLE_DEVICES"] = devices
+        record["devices"] = devices
     env.update({
         "VLLM_USE_V2_MODEL_RUNNER": "0",
         "VLLM_ENGINE_READY_TIMEOUT_S": "36000",
@@ -371,9 +389,9 @@ def main() -> int:
     entries = [e for e in MATRIX if (not groups or e[1] in groups) and e[0] not in skip]
 
     if args.list:
-        print(f"{'name':<24} {'group':<10} {'DP':>3} {'TP':>3}  overrides")
-        for name, group, dp, tp, add, extra in entries:
-            print(f"{name:<24} {group:<10} {dp:>3} {tp:>3}  {add or ''} {' '.join(extra)}")
+        print(f"{'name':<24} {'group':<10} {'DP':>3} {'TP':>3}  {'devices':<18} overrides")
+        for name, group, dp, tp, dev, add, extra in entries:
+            print(f"{name:<24} {group:<10} {dp:>3} {tp:>3}  {dev or 'all':<18} {add or ''} {' '.join(extra)}")
         print(f"\n{len(entries)} runs. Each loads the full checkpoint; budget "
               f"startup + {len(TTFT_LENGTHS) * args.ttft_repeats} TTFT requests + "
               f"{len(QPS_CONCURRENCY) * args.qps_duration}s of load per run.")
