@@ -131,28 +131,60 @@ def main() -> int:
         rep.check("K3.floor_above_sequence_is_safe", False,
                   detail=f"{type(exc).__name__}: {exc}", critical=True)
 
-    # --- K4: an in-range floor must actually change the result -------------
-    mid = [max(1, int(seqused[i]) // 2) for i in range(num_reqs)]
-    out_mid = run(mid)
-    changed = not torch.equal(out_mid, base)
-    rep.check("K4.in_range_floor_changes_output", changed, "different from unfloored",
-              f"max_abs_diff={float((out_mid - base).abs().max()):.3e}", critical=True,
-              detail="a patch that silently ignores the tensor would still pass K1-K3")
+    # --- the only floors that can possibly bite ----------------------------
+    # The mask is bottom-right aligned: a request's last query row sits at
+    # absolute position seqused-1 and already reads only [seqused-1-win_left,
+    # seqused-1]. A floor at or below that natural left edge narrows NOTHING,
+    # so sweeping fractions of seqused (which is what an earlier version of
+    # this file did) mostly produces no-ops and makes a correct kernel look
+    # broken. The meaningful range is inside the last window.
+    win_left = int(kwargs.get("ori_win_left") or 0)
+    edges = [int(seqused[i]) - 1 - win_left for i in range(num_reqs)]   # no-op boundary
+    lasts = [int(seqused[i]) - 1 for i in range(num_reqs)]              # single-key boundary
+    rep.fact("natural_left_edges", edges)
+    rep.fact("last_positions", lasts)
+    if min(lasts) <= max(0, min(edges)):
+        rep.check("floor_range_is_testable", None,
+                  detail="captured call has no window to narrow (seqused <= ori_win_left); "
+                         "capture a longer prefill chunk")
+        return rep.emit(args.results_dir)
 
-    # --- K5: raising the floor keeps narrowing -----------------------------
-    rows = []
-    prev = base
-    for frac in (0.25, 0.5, 0.75):
-        f = [max(1, int(int(seqused[i]) * frac)) for i in range(num_reqs)]
-        cur = run(f)
-        rows.append({"frac": frac,
+    def floor_at(frac: float):
+        """Interpolate inside each request's last window."""
+        return [max(0, int(edges[i] + frac * (lasts[i] - edges[i]))) for i in range(num_reqs)]
+
+    # --- K4: a floor INSIDE the window must change the result --------------
+    out_mid = run(floor_at(0.5))
+    changed = not torch.equal(out_mid, base)
+    rep.check("K4.in_window_floor_changes_output", changed, "different from unfloored",
+              f"max_abs_diff={float((out_mid - base).abs().max()):.3e}", critical=True,
+              detail=("A patch that silently ignores the tensor still passes K1-K3, so this is "
+                      "the check that proves the floor is wired. The floor used here is "
+                      "halfway between the natural left edge and the last position, which is "
+                      "the only interval where a floor can narrow anything."))
+
+    # --- K4b: a floor AT the natural edge must be a no-op ------------------
+    out_edge = run([max(0, e) for e in edges])
+    rep.check("K4b.floor_at_natural_edge_is_noop", torch.equal(out_edge, base),
+              "bit-identical", f"max_abs_diff={float((out_edge - base).abs().max()):.3e}",
+              detail="a floor that does not exceed max(pos-win_left, 0) must change nothing; "
+                     "if it does, the index frame is off by a constant")
+
+    # --- K5: monotone narrowing across the window --------------------------
+    rows, prev = [], base
+    for frac in (0.25, 0.5, 0.75, 1.0):
+        cur = run(floor_at(frac))
+        rows.append({"frac": frac, "floor": floor_at(frac)[0],
                      "diff_vs_base": float((cur - base).abs().max()),
                      "diff_vs_prev": float((cur - prev).abs().max())})
         prev = cur
     rep.fact("floor_sweep", rows)
-    never_reverts = all(r["diff_vs_base"] > 0 for r in rows)
-    rep.check("K5.monotone_narrowing", never_reverts, "every floor differs from unfloored",
-              rows, detail="if a mid floor reverts to the base output the index frame is wrong")
+    grows = all(rows[i]["diff_vs_base"] >= rows[i - 1]["diff_vs_base"] for i in range(1, len(rows)))
+    rep.check("K5.monotone_narrowing", grows and rows[-1]["diff_vs_base"] > 0,
+              "divergence from base grows as the floor rises", rows,
+              detail="raising the floor can only remove keys, so the output must move away "
+                     "from the unfloored result monotonically; a non-monotone sweep means the "
+                     "floor is being applied in the wrong index frame")
 
     rep.note("Frame of reference: ori_win_floor[b] is an ABSOLUTE index in the same logical "
              "KV frame as the kernel's oriMaskLeft/oriMaskRight, i.e. [0, seqused_ori_kv[b]). "

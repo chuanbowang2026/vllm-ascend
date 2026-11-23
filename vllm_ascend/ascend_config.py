@@ -746,11 +746,20 @@ class AscendConfig:
                 "hit leaves the decoder sliding-window KV unwritten below the replay tail. "
                 "Pass --no-enable-prefix-caching."
             )
-        if int(getattr(hf_text_config, "vision_n_layers", 0) or 0) > 0:
+        # The official DeepSeek-V4.1-Flash checkpoint always carries a vision
+        # tower, so `vision_n_layers > 0` alone would refuse every real
+        # deployment. What actually matters is whether images can reach the
+        # model: only then do image spans widen the sliding window in-kernel
+        # and break the sliding_window bound on the replay tail. Same predicate
+        # the model itself uses (models/deepseek_v41/vl_model.py:75).
+        mm_config = getattr(getattr(vc, "model_config", None), "multimodal_config", None)
+        image_limit = 0 if mm_config is None else int(mm_config.get_limit_per_prompt("image") or 0)
+        if int(getattr(hf_text_config, "vision_n_layers", 0) or 0) > 0 and image_limit > 0:
             raise ValueError(
                 "decoder SWA bounded replay does not support the vision path yet: image spans "
                 "widen the sliding window in-kernel, so the replay tail is not bounded by "
-                "sliding_window alone."
+                "sliding_window alone. Serve text-only (--limit-mm-per-prompt '{\"image\":0}') "
+                "to use it on a multimodal checkpoint."
             )
         if get_current_hardware_profile().supports(HardwareCapability.DSV41_PACKED_CACHE):
             # The packed-cache path calls mixed_quant_attention.qsmla, whose

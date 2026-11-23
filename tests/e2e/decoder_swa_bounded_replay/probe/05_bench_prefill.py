@@ -25,6 +25,7 @@ import os
 import statistics
 import sys
 import time
+import uuid
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -71,11 +72,19 @@ def post(url: str, payload: dict, timeout: float) -> tuple[dict, float]:
 
 
 def make_prompt(approx_tokens: int) -> str:
-    # ~1 token per short word for this tokenizer family; the exact count is read
-    # back from usage.prompt_tokens, so approximation here is fine.
+    """A prompt of roughly `approx_tokens` tokens, unique on every call.
+
+    The uniqueness is load-bearing. An earlier version returned the same text
+    for the same length, so every repeat after the first hit the prefix cache:
+    a measured 99.2% hit rate, which turned the "best" throughput sample into
+    a ~261% MFU artifact. Prefixing random bytes forces a real prefill each
+    time. The exact token count is read back from usage.prompt_tokens, so the
+    approximation here does not matter.
+    """
+    nonce = uuid.uuid4().hex
     chunk = "the quick brown fox jumps over the lazy dog and then rests a while . "
     reps = max(1, approx_tokens // 16 + 1)
-    return (chunk * reps)[: approx_tokens * 6]
+    return nonce + " " + (chunk * reps)[: approx_tokens * 6]
 
 
 def main() -> int:
